@@ -310,7 +310,7 @@ function BudgetSection({ budgetPlan }) {
     if (!budgetPlan || typeof budgetPlan !== "object") return [];
     const source = readValue(
       budgetPlan,
-      ["allocations", "category_allocations", "breakdown"],
+      ["allocations", "category_allocations", "breakdown", "category_budgets"],
       null,
     );
     if (Array.isArray(source)) {
