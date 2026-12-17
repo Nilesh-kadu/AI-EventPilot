@@ -1,0 +1,46 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Node dependencies
+node_modules/
+**/node_modules/
+
+# Frontend build output
+dist/
+**/dist/
+
+# Local development files
+.vite/
+# DeepEval local cache and run history
+.deepeval/
+
+# Local database and generated cache
+data/*.db
+data/*.sqlite
+data/*.sqlite3
+
+.deepeval/
+data/*.db
+data/*.sqlite
+data/*.sqlite3
+.env
+.env.*
+!.env.example
+.venv/
+node_modules/
+**/node_modules/
+dist/
+**/dist/

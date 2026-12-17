@@ -1,0 +1,15 @@
+
+[project]
+name = "ai-eventpilot"
+version = "0.1.0"
+description = "Secure multi-agent event planning assistant"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
