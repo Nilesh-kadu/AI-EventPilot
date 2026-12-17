@@ -585,20 +585,54 @@ function VendorCard({ vendor, category }) {
 
 function VendorsSection({ services }) {
   const [selected, setSelected] = useState("all");
+
   const available = categories.flatMap((category) => {
-    const results = services?.[category.key]?.results;
-    return Array.isArray(results)
-      ? results.map((vendor) => ({
-          vendor,
-          category: category.label,
-          key: category.key,
-        }))
-      : [];
+    const service = services?.[category.key] || {};
+
+    // Include all three API result arrays.
+    const candidates = [
+      ...(Array.isArray(service.qualified_vendors)
+        ? service.qualified_vendors
+        : []),
+      ...(Array.isArray(service.unpriced_vendors)
+        ? service.unpriced_vendors
+        : []),
+      ...(Array.isArray(service.results) ? service.results : []),
+    ];
+
+    // Remove duplicate vendors.
+    const seen = new Set();
+
+    const uniqueVendors = candidates.filter((vendor) => {
+      const identity =
+        vendor.source_url ||
+        vendor.website ||
+        (vendor.osm_type && vendor.osm_id
+          ? `${vendor.osm_type}-${vendor.osm_id}`
+          : vendor.name?.toLowerCase());
+
+      if (!identity || seen.has(identity)) return false;
+
+      seen.add(identity);
+      return true;
+    });
+
+    // Show a maximum of five vendors per category.
+    return uniqueVendors.slice(0, 5).map((vendor) => ({
+      vendor,
+      category: category.label,
+      key: category.key,
+    }));
   });
+
   const visible =
     selected === "all"
       ? available
       : available.filter((item) => item.key === selected);
+
+  const getCategoryCount = (key) =>
+    available.filter((item) => item.key === key).length;
+
   return (
     <section className="panel vendors-panel" id="vendors">
       <div className="panel-heading vendors-heading">
@@ -609,6 +643,7 @@ function VendorsSection({ services }) {
           View All Vendors <ArrowRight size={15} />
         </a>
       </div>
+
       <div className="vendor-filters">
         <button
           className={selected === "all" ? "filter active" : "filter"}
@@ -616,6 +651,7 @@ function VendorsSection({ services }) {
         >
           All ({available.length})
         </button>
+
         {categories.map(({ key, label, icon: Icon }) => (
           <button
             key={key}
@@ -623,19 +659,18 @@ function VendorsSection({ services }) {
             onClick={() => setSelected(key)}
           >
             <Icon size={14} />
-            {label} (
-            {services?.[key]?.result_count ??
-              services?.[key]?.results?.length ??
-              0}
-            )
+            {label} ({getCategoryCount(key)})
           </button>
         ))}
       </div>
+
       {visible.length ? (
         <div className="vendor-grid">
-          {visible.slice(0, 9).map((item, index) => (
+          {visible.map((item) => (
             <VendorCard
-              key={`${item.key}-${index}`}
+              key={`${item.key}-${item.vendor.osm_type || ""}-${
+                item.vendor.osm_id || item.vendor.source_url || item.vendor.name
+              }`}
               vendor={item.vendor}
               category={item.category}
             />
