@@ -1,10 +1,13 @@
 
 import logging
 import os
-from typing import TypedDict, Any
+import operator
+import time
+from typing import TypedDict, Any, Annotated
 
 from langchain_core.messages import SystemMessage, HumanMessage
 from langgraph.graph import StateGraph, START, END
+from langgraph.types import Send
 
 from agents.supervisor_llm import get_groq_llm
 from agents.venue_agent import venue_discovery_agent
@@ -13,12 +16,15 @@ from agents.decoration_agent import decoration_discovery_agent
 from agents.photography_agent import photography_discovery_agent
 from agents.makeup_agent import makeup_discovery_agent
 from agents.transport_agent import transport_discovery_agent
+
 from services.vendor_relevance import filter_relevant_vendors
 from services.vendor_price_enrichment import enrich_catering_price
-from services.vendor_shortlisting import positive_number
-
+from services.vendor_shortlisting import (
+    positive_number,
+    shortlist_vendors,
+)
 from services.budget_planner import create_budget_plan
-from services.vendor_shortlisting import shortlist_vendors
+
 from agents.prompts import SUPERVISOR_SYSTEM_PROMPT
 
 from security.input_guardrails import (
@@ -30,22 +36,43 @@ from config.settings import settings
 from models.event import EventRequest
 
 
-# Logging configuration
 logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+# Explicit console handler for application timing logs.
+if not logger.handlers:
+    console_handler = logging.StreamHandler()
+    console_handler.setLevel(logging.INFO)
+
+    console_formatter = logging.Formatter(
+        "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
+    )
+
+    console_handler.setFormatter(console_formatter)
+    logger.addHandler(console_handler)
+
+logger.propagate = False
 
 
+# ============================================================
+# 1. SHARED EVENT STATE
+# ============================================================
 
 class EventState(TypedDict, total=False):
     user_input: str
     is_valid: bool
     error: str
+
     event_request: dict[str, Any]
     response: str
-    completed_services: list[str]
+
+    # Each parallel agent contributes one completed service.
+    # operator.add safely combines concurrent updates.
+    completed_services: Annotated[list[str], operator.add]
+
     budget_plan: dict[str, Any]
     budget_plan_error: str | None
 
-    # Venue results
+    # Venue
     venue_results: list[Any]
     ranked_venue_results: list[Any]
     venue_error: str | None
@@ -53,8 +80,10 @@ class EventState(TypedDict, total=False):
     venue_is_stale: bool
     venue_cache_age_seconds: float | None
     venue_discovery_source: str
+    venue_qualified_results: list[Any]
+    venue_unpriced_results: list[Any]
 
-    # Catering results
+    # Catering
     catering_results: list[Any]
     ranked_catering_results: list[Any]
     catering_error: str | None
@@ -62,8 +91,10 @@ class EventState(TypedDict, total=False):
     catering_is_stale: bool
     catering_cache_age_seconds: float | None
     catering_discovery_source: str
+    catering_qualified_results: list[Any]
+    catering_unpriced_results: list[Any]
 
-    # Decoration results
+    # Decoration
     decoration_results: list[Any]
     ranked_decoration_results: list[Any]
     decoration_error: str | None
@@ -71,8 +102,10 @@ class EventState(TypedDict, total=False):
     decoration_is_stale: bool
     decoration_cache_age_seconds: float | None
     decoration_discovery_source: str
+    decoration_qualified_results: list[Any]
+    decoration_unpriced_results: list[Any]
 
-    # Photography results
+    # Photography
     photography_results: list[Any]
     ranked_photography_results: list[Any]
     photography_error: str | None
@@ -80,8 +113,10 @@ class EventState(TypedDict, total=False):
     photography_is_stale: bool
     photography_cache_age_seconds: float | None
     photography_discovery_source: str
+    photography_qualified_results: list[Any]
+    photography_unpriced_results: list[Any]
 
-    # Makeup results
+    # Makeup
     makeup_results: list[Any]
     ranked_makeup_results: list[Any]
     makeup_error: str | None
@@ -89,8 +124,10 @@ class EventState(TypedDict, total=False):
     makeup_is_stale: bool
     makeup_cache_age_seconds: float | None
     makeup_discovery_source: str
+    makeup_qualified_results: list[Any]
+    makeup_unpriced_results: list[Any]
 
-    # Transport results
+    # Transport
     transport_results: list[Any]
     ranked_transport_results: list[Any]
     transport_error: str | None
@@ -98,29 +135,13 @@ class EventState(TypedDict, total=False):
     transport_is_stale: bool
     transport_cache_age_seconds: float | None
     transport_discovery_source: str
-
-    # Budget-qualified and unpriced vendor results
-    venue_qualified_results: list[Any]
-    venue_unpriced_results: list[Any]
-
-    catering_qualified_results: list[Any]
-    catering_unpriced_results: list[Any]
-
-    decoration_qualified_results: list[Any]
-    decoration_unpriced_results: list[Any]
-
-    photography_qualified_results: list[Any]
-    photography_unpriced_results: list[Any]
-
-    makeup_qualified_results: list[Any]
-    makeup_unpriced_results: list[Any]
-
     transport_qualified_results: list[Any]
     transport_unpriced_results: list[Any]
 
 
-
-# 1. Agent registry
+# ============================================================
+# 2. AGENT REGISTRY
+# ============================================================
 
 SERVICE_AGENTS = {
     "venue": venue_discovery_agent,
@@ -141,7 +162,9 @@ SERVICE_ORDER = [
 ]
 
 
-# 2. Input validation
+# ============================================================
+# 3. INPUT VALIDATION
+# ============================================================
 
 def validate_input_node(state: EventState):
     try:
@@ -164,7 +187,9 @@ def route_after_validation(state: EventState):
     return "extract_event" if state.get("is_valid") else "reject"
 
 
-# 3. Event extraction
+# ============================================================
+# 4. EVENT EXTRACTION AND BUDGET PLANNING
+# ============================================================
 
 def extract_event_node(state: EventState):
 
@@ -178,16 +203,14 @@ def extract_event_node(state: EventState):
 
     event_request = result.model_dump(mode="json")
 
-    # Select services for discovery.
+    # Select requested categories.
     requested_categories = event_request.get("categories") or []
 
     if not requested_categories:
-        # No specific services requested:
-        # Discover all six services automatically.
+        # Default: discover all six categories.
         event_request["categories"] = SERVICE_ORDER.copy()
 
     else:
-        # Discover only explicitly requested supported services.
         event_request["categories"] = [
             category
             for category in requested_categories
@@ -202,7 +225,6 @@ def extract_event_node(state: EventState):
     budget_plan = None
     budget_plan_error = None
 
-    # Create budget plan when the user provides a total budget.
     total_budget = event_request.get("budget")
 
     if total_budget is not None:
@@ -211,7 +233,6 @@ def extract_event_node(state: EventState):
                 total_budget=float(total_budget)
             )
 
-            # Pass category budgets to all service agents.
             event_request["category_budgets"] = (
                 budget_plan["category_budgets"]
             )
@@ -224,32 +245,65 @@ def extract_event_node(state: EventState):
         "event_request": event_request,
         "budget_plan": budget_plan,
         "budget_plan_error": budget_plan_error,
-        "completed_services": [],
         "response": "I have understood your event requirements.",
     }
 
 
-# 4. Dynamic routing
+# ============================================================
+# 5. PARALLEL DISCOVERY ROUTING
+# ============================================================
 
-def route_next_service(state: EventState):
+def dispatch_discovery_services(state: EventState):
+    """
+    Dispatch all requested category agents concurrently.
+
+    LangGraph Send allows multiple discovery nodes to execute
+    in parallel instead of executing them sequentially.
+    """
 
     event_request = state.get("event_request") or {}
 
     if not event_request.get("location"):
-        return "finish"
+        logger.warning(
+            "No event location provided. Skipping vendor discovery."
+        )
+        return END
 
     requested = event_request.get("categories", [])
-    completed = state.get("completed_services", [])
 
-    for service in SERVICE_ORDER:
-        if service in requested and service not in completed:
-            return f"discover_{service}"
+    selected_services = [
+        service
+        for service in SERVICE_ORDER
+        if service in requested
+    ]
 
-    return "finish"
+    if not selected_services:
+        logger.info("No vendor categories selected.")
+        return END
 
+    logger.info(
+        "Starting parallel discovery for: %s",
+        selected_services,
+    )
+
+    return [
+        Send(
+            f"discover_{service}",
+            dict(state),
+        )
+        for service in selected_services
+    ]
+
+
+# ============================================================
+# BACKWARD-COMPATIBLE ROUTING HELPERS
+# ============================================================
 
 def route_after_extraction(state: EventState):
-    """Legacy-compatible initial routing."""
+    """
+    Legacy routing helper retained for existing tests
+    and callers. The active graph uses parallel dispatch.
+    """
 
     event_request = state.get("event_request") or {}
 
@@ -261,11 +315,18 @@ def route_after_extraction(state: EventState):
     if "venue" in requested:
         return "discover_venues"
 
-    return route_next_service(state)
+    for service in SERVICE_ORDER:
+        if service in requested:
+            return f"discover_{service}"
+
+    return "finish"
 
 
 def route_after_venue(state: EventState):
-    """Legacy-compatible routing after venue discovery."""
+    """
+    Legacy sequential routing helper.
+    The active graph does not use this function.
+    """
 
     updated_state = dict(state)
 
@@ -278,13 +339,28 @@ def route_after_venue(state: EventState):
 
     updated_state["completed_services"] = completed
 
-    next_service = route_next_service(updated_state)
+    event_request = updated_state.get("event_request") or {}
 
-    if next_service == "discover_venue":
-        return "discover_venues"
+    if not event_request.get("location"):
+        return "finish"
 
-    return next_service
-# Catering price enrichment configuration
+    requested = event_request.get("categories", [])
+
+    for service in SERVICE_ORDER:
+        if service in requested and service not in completed:
+            return (
+                "discover_venues"
+                if service == "venue"
+                else f"discover_{service}"
+            )
+
+    return "finish"
+
+
+# ============================================================
+# 6. CATERING PRICE ENRICHMENT
+# ============================================================
+
 MAX_CATERING_PRICE_LOOKUPS = 3
 
 CATERING_PRICE_FIELDS = (
@@ -301,10 +377,12 @@ CATERING_PRICE_FIELDS = (
 def enrich_catering_vendors(
     vendors: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Enrich a limited number of catering vendors with public price evidence.
+    """
+    Enrich a limited number of catering vendors with public
+    price evidence.
 
-    Existing usable prices are preserved. Publicly discovered prices
-    remain unverified until confirmed directly with the vendor.
+    Existing usable prices are preserved.
+    Discovered prices remain unverified until confirmed.
     """
 
     enriched_vendors = []
@@ -313,7 +391,6 @@ def enrich_catering_vendors(
     for original_vendor in vendors:
         vendor = dict(original_vendor)
 
-        # Preserve existing usable pricing.
         has_existing_price = any(
             positive_number(vendor.get(field)) is not None
             for field in CATERING_PRICE_FIELDS
@@ -323,7 +400,6 @@ def enrich_catering_vendors(
             enriched_vendors.append(vendor)
             continue
 
-        # Bound external search calls to control latency.
         if lookup_count >= MAX_CATERING_PRICE_LOOKUPS:
             enriched_vendors.append(vendor)
             continue
@@ -360,16 +436,19 @@ def enrich_catering_vendors(
 
     return enriched_vendors
 
-# 5. Reusable discovery node
 
+# ============================================================
+# 7. REUSABLE DISCOVERY NODE
+# ============================================================
 
 def create_discovery_node(service: str):
 
     agent = SERVICE_AGENTS[service]
 
     def discovery_node(state: EventState):
+        node_started = time.perf_counter()
+        print(f"\n[DEBUG] {service} discovery node STARTED", flush=True)
 
-        # Initialize defaults so the return dictionary is always safe.
         results = []
         ranked_results = []
         qualified_results = []
@@ -383,25 +462,28 @@ def create_discovery_node(service: str):
         discovery_source = "unknown"
 
         try:
-            # Execute the service agent.
+            # Run the category-specific agent.
+            agent_started = time.perf_counter()
             result = agent(state["event_request"])
 
-            # Validate agent response.
+            logger.info(
+                "[TIMING] %s agent execution: %.2f seconds",
+                service,
+                time.perf_counter() - agent_started,
+            )
+
             if not isinstance(result, dict):
                 raise TypeError(
                     f"{service} agent returned "
                     f"{type(result).__name__}, expected dict."
                 )
 
-            # Diagnostic logging: inspect response structure.
             logger.info(
                 "[%s] Agent returned keys: %s",
                 service,
                 list(result.keys()),
             )
 
-            # Log response field types and collection sizes
-            # without exposing vendor contact details.
             response_summary = {}
 
             for key, value in result.items():
@@ -421,16 +503,17 @@ def create_discovery_node(service: str):
                 response_summary,
             )
 
-            # Extract vendor results.
+            # Extract raw and ranked results.
             results = result.get(
-                f"{service}_results", []
+                f"{service}_results",
+                [],
             )
 
             ranked_results = result.get(
-                f"ranked_{service}_results", []
+                f"ranked_{service}_results",
+                [],
             )
 
-            # Validate result types.
             if not isinstance(results, list):
                 logger.warning(
                     "[%s] Invalid raw results type: %s",
@@ -447,45 +530,52 @@ def create_discovery_node(service: str):
                 )
                 ranked_results = []
 
-            # Prefer ranked results, falling back to raw results.
+            # Prefer ranked results.
             shortlist_candidates = (
                 ranked_results
                 if ranked_results
                 else results
             )
 
-            # STEP 1: Vendor relevance validation.
+            # STEP 1: Relevance validation.
+            relevance_started = time.perf_counter()
+
             relevance = filter_relevant_vendors(
                 shortlist_candidates,
                 service=service,
             )
 
+            logger.info(
+                "[TIMING] %s relevance filtering: %.2f seconds",
+                service,
+                time.perf_counter() - relevance_started,
+            )
+
             relevant_vendors = relevance["valid_vendors"]
             rejected_vendors = relevance["rejected_vendors"]
-            # STEP 1.5: Catering price enrichment.
-            if service == "catering" and relevant_vendors:
-                relevant_vendors = enrich_catering_vendors(
-                    relevant_vendors
-                )
 
-                logger.info(
-                    "[catering] Price enrichment completed for %d vendors",
-                    len(relevant_vendors),
-                )
+            
 
             logger.info(
-                "[%s] Relevance validation: "
-                "%d valid, %d rejected",
+                "[%s] Relevance validation: %d valid, %d rejected",
                 service,
                 len(relevant_vendors),
                 len(rejected_vendors),
             )
 
-            # STEP 2: Centralized budget-based shortlisting.
+            # STEP 2: Budget shortlisting.
+            shortlist_started = time.perf_counter()
+
             shortlist = shortlist_vendors(
                 service=service,
                 vendors=relevant_vendors,
                 event_request=state.get("event_request") or {},
+            )
+
+            logger.info(
+                "[TIMING] %s budget shortlisting: %.2f seconds",
+                service,
+                time.perf_counter() - shortlist_started,
             )
 
             qualified_results = shortlist["budget_qualified"]
@@ -499,12 +589,11 @@ def create_discovery_node(service: str):
                 len(unpriced_results),
             )
 
-            # Extract service error.
+            # Extract service metadata.
             error = result.get(
                 f"{service}_error"
             )
 
-            # Support old and new agent response formats.
             cache_status = result.get(
                 f"{service}_cache_status",
                 result.get("cache_status", "unknown"),
@@ -525,7 +614,6 @@ def create_discovery_node(service: str):
                 result.get("discovery_source", "unknown"),
             )
 
-            # Log extracted result information.
             logger.info(
                 "[%s] Extracted: raw=%d, ranked=%d, "
                 "relevant=%d, rejected=%d, qualified=%d, "
@@ -563,45 +651,44 @@ def create_discovery_node(service: str):
             cache_age = None
             discovery_source = "none"
 
-        # Mark the agent as executed.
-        completed = list(
-            state.get("completed_services", [])
+        logger.info(
+            "[TIMING] %s TOTAL NODE TIME: %.2f seconds",
+            service,
+            time.perf_counter() - node_started,
         )
-
-        if service not in completed:
-            completed.append(service)
 
         logger.info(
             "[%s] Discovery execution completed",
             service,
         )
 
+        # IMPORTANT:
+        # Every parallel node updates only its own category fields.
+        # completed_services uses the operator.add reducer.
         return {
-            # Original agent results.
             f"{service}_results": results,
             f"ranked_{service}_results": ranked_results,
 
-            # Relevance validation results.
             f"{service}_rejected_results": rejected_vendors,
 
-            # Budget shortlisting results.
             f"{service}_qualified_results": qualified_results,
             f"{service}_unpriced_results": unpriced_results,
 
-            # Service metadata.
             f"{service}_error": error,
             f"{service}_cache_status": cache_status,
             f"{service}_is_stale": is_stale,
             f"{service}_cache_age_seconds": cache_age,
             f"{service}_discovery_source": discovery_source,
 
-            "completed_services": completed,
+            "completed_services": [service],
         }
 
     return discovery_node
 
 
-# 6. Build LangGraph workflow
+# ============================================================
+# 8. BUILD LANGGRAPH WORKFLOW
+# ============================================================
 
 def build_eventpilot_graph():
 
@@ -617,6 +704,7 @@ def build_eventpilot_graph():
         extract_event_node,
     )
 
+    # Register all category discovery nodes.
     for service in SERVICE_ORDER:
         workflow.add_node(
             f"discover_{service}",
@@ -637,24 +725,18 @@ def build_eventpilot_graph():
         },
     )
 
-    routing_map = {
-        f"discover_{service}": f"discover_{service}"
-        for service in SERVICE_ORDER
-    }
-
-    routing_map["finish"] = END
-
+    # Dispatch all selected services concurrently.
     workflow.add_conditional_edges(
         "extract_event",
-        route_next_service,
-        routing_map,
+        dispatch_discovery_services,
     )
 
+    # Each parallel discovery branch finishes independently.
+    # LangGraph waits for the parallel branches before END.
     for service in SERVICE_ORDER:
-        workflow.add_conditional_edges(
+        workflow.add_edge(
             f"discover_{service}",
-            route_next_service,
-            routing_map,
+            END,
         )
 
     return workflow.compile()
@@ -663,7 +745,9 @@ def build_eventpilot_graph():
 eventpilot_graph = build_eventpilot_graph()
 
 
-# 7. Optional Langfuse integration
+# ============================================================
+# 9. OPTIONAL LANGFUSE INTEGRATION
+# ============================================================
 
 def create_langfuse_handler():
 
@@ -671,8 +755,8 @@ def create_langfuse_handler():
     secret_key = settings.langfuse_secret_key
 
     if not public_key or not secret_key:
-        print(
-            "[INFO] Langfuse disabled: credentials not configured."
+        logger.info(
+            "Langfuse disabled: credentials not configured."
         )
         return None
 
@@ -691,13 +775,16 @@ def create_langfuse_handler():
         return CallbackHandler()
 
     except Exception as exc:
-        print(
-            f"[WARNING] Langfuse initialization failed: {exc}"
+        logger.warning(
+            "Langfuse initialization failed: %s",
+            exc,
         )
         return None
 
 
-# 8. Public application function
+# ============================================================
+# 10. PUBLIC APPLICATION FUNCTION
+# ============================================================
 
 def run_eventpilot(user_input: str):
 
@@ -714,8 +801,10 @@ def run_eventpilot(user_input: str):
 
         initial_state[f"{service}_results"] = []
         initial_state[f"ranked_{service}_results"] = []
+
         initial_state[f"{service}_qualified_results"] = []
         initial_state[f"{service}_unpriced_results"] = []
+
         initial_state[f"{service}_error"] = None
 
         initial_state[f"{service}_cache_status"] = (
@@ -752,6 +841,7 @@ def run_eventpilot(user_input: str):
                 get_client().flush()
 
             except Exception as exc:
-                print(
-                    f"[WARNING] Langfuse flush failed: {exc}"
+                logger.warning(
+                    "Langfuse flush failed: %s",
+                    exc,
                 )

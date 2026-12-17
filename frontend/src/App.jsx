@@ -519,17 +519,80 @@ function BudgetSection({ budgetPlan }) {
   );
 }
 
+
+function getContactValue(vendor, field) {
+  const direct = vendor?.[field];
+
+  if (typeof direct === "string" && direct.trim()) {
+    return direct.trim();
+  }
+
+  const nested = vendor?.contact_profile?.[field]?.value;
+
+  return typeof nested === "string" ? nested.trim() : "";
+}
+
+function getVendorLinks(vendor) {
+  const phone = getContactValue(vendor, "phone");
+  const website =
+    getContactValue(vendor, "website") ||
+    vendor?.website ||
+    vendor?.source_url ||
+    "";
+
+  const digits = phone.replace(/\D/g, "");
+  const validPhone =
+    digits.length >= 10 && digits.length <= 13;
+
+  const validWebsite =
+    typeof website === "string" &&
+    /^https?:\/\//i.test(website);
+
+  const latitude = vendor?.latitude;
+  const longitude = vendor?.longitude;
+
+  const mapUrl =
+    Number.isFinite(Number(latitude)) &&
+    Number.isFinite(Number(longitude))
+      ? `https://www.google.com/maps/search/?api=1&query=${latitude},${longitude}`
+      : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+          `${getVendorName(vendor)} ${vendor?.location || vendor?.address || ""}`
+        )}`;
+
+  return {
+    phone: validPhone ? `tel:${digits}` : "",
+    website: validWebsite ? website : "",
+    map: mapUrl,
+  };
+}
+
 function VendorCard({ vendor, category }) {
   const name = getVendorName(vendor);
   const price = getVendorPrice(vendor);
-  const image = readValue(vendor, ["image_url", "image", "photo_url"], "");
-  const rating = readValue(vendor, ["rating", "average_rating"], null);
+
+  const image = readValue(
+    vendor,
+    ["image_url", "image", "photo_url"],
+    ""
+  );
+
+  const rating = readValue(
+    vendor,
+    ["rating", "average_rating"],
+    null
+  );
+
   const address = readValue(
     vendor,
     ["address", "location", "area"],
-    "Location not provided",
+    "Location not provided"
   );
-  const phone = readValue(vendor, ["phone", "phone_number", "contact"], "");
+
+  const links = getVendorLinks(vendor);
+
+  const contactUrl =
+    links.phone || links.website || links.map;
+
   return (
     <article className="vendor-card">
       <div className="vendor-image">
@@ -541,47 +604,95 @@ function VendorCard({ vendor, category }) {
             <span>Vendor image unavailable</span>
           </div>
         )}
+
         <span className="vendor-tag">{category}</span>
-        <button className="favorite-button" aria-label={`Save ${name}`}>
+
+        <button
+          className="favorite-button"
+          aria-label={`Save ${name}`}
+          type="button"
+        >
           <Heart size={18} />
         </button>
       </div>
+
       <div className="vendor-info">
         <h3>{name}</h3>
+
         <p className="vendor-location">
           <MapPin size={13} />
           {address}
         </p>
+
         {rating && (
           <p className="vendor-rating">
             <Star size={14} fill="currentColor" />
             {rating}
           </p>
         )}
+
         <div className="vendor-bottom">
           <span>
-            {price !== null ? (
+            {price !== null && price !== "" ? (
               <>
                 From <strong>{money(price)}</strong>
               </>
+            ) : contactUrl ? (
+              <a
+                href={contactUrl}
+                className="vendor-contact-link"
+                target={links.phone ? undefined : "_blank"}
+                rel={links.phone ? undefined : "noopener noreferrer"}
+              >
+                Contact for pricing
+              </a>
             ) : (
-              "Contact for pricing"
+              "Contact details unavailable"
             )}
           </span>
-          {phone && (
+
+          <div className="vendor-actions">
+            {links.phone && (
+              <a
+                href={links.phone}
+                className="call-button"
+                aria-label={`Call ${name}`}
+                title="Call vendor"
+              >
+                <Phone size={17} />
+              </a>
+            )}
+
+            {links.website && (
+              <a
+                href={links.website}
+                className="call-button"
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label={`Visit ${name} website`}
+                title="Visit website"
+              >
+                <ArrowRight size={17} />
+              </a>
+            )}
+
             <a
-              href={`tel:${phone}`}
+              href={links.map}
               className="call-button"
-              aria-label={`Call ${name}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label={`Find ${name} on Google Maps`}
+              title="View on map"
             >
-              <Phone size={17} />
+              <MapPin size={17} />
             </a>
-          )}
+          </div>
         </div>
       </div>
     </article>
   );
 }
+
 
 function VendorsSection({ services }) {
   const [selected, setSelected] = useState("all");

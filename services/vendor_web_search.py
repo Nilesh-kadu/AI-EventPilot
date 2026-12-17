@@ -95,7 +95,7 @@ def _search_vendor_web_uncached(
                     query,
                     region="in-en",
                     max_results=max_results,
-                    backend="auto",
+                    backend="yahoo",
 
                 )
             )
@@ -313,7 +313,7 @@ def search_service_web(
                            query,
                            region="in-en",
                            max_results=max_results,
-                           backend="auto",
+                           backend="yahoo",
                     )
                 )
 
